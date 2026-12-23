@@ -7,6 +7,7 @@ use gpui::{
     ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
+use parking_lot::Mutex;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -123,6 +124,7 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+#[derive(Clone)]
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
@@ -156,11 +158,49 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
 }
 
+#[derive(Clone)]
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+}
+
+/// The pipelines every window on a device can share.
+///
+/// Without it, GPUI parses the shaders and builds every pipeline again for each new
+/// window. An application that opens a window per key press pays for that
+/// each time, although nothing about the pipelines differs between windows
+/// with the same surface format and alpha mode. The cache lives in the
+/// context, so it goes when the device does.
+#[derive(Clone, Default)]
+pub(crate) struct PipelineCache(Arc<Mutex<Vec<(PipelineKey, CachedPipelines)>>>);
+
+/// Everything `create_pipelines` takes that can differ between two windows on
+/// one device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PipelineKey {
+    surface_format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    path_sample_count: u32,
+}
+
+type CachedPipelines = (WgpuBindGroupLayouts, WgpuPipelines);
+
+impl PipelineCache {
+    fn get_or_create(
+        &self,
+        key: PipelineKey,
+        create: impl FnOnce() -> CachedPipelines,
+    ) -> CachedPipelines {
+        let mut cached = self.0.lock();
+        if let Some((_, pipelines)) = cached.iter().find(|(k, _)| *k == key) {
+            return pipelines.clone();
+        }
+        let pipelines = create();
+        cached.push((key, pipelines.clone()));
+        pipelines
+    }
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -1225,16 +1265,25 @@ impl WgpuRendererCore {
         let uses_webgl_instance_data = context.uses_webgl_instance_data();
         let dual_source_blending =
             context.supports_dual_source_blending() && !uses_webgl_instance_data;
-        let bind_group_layouts = Self::create_bind_group_layouts(&device, uses_webgl_instance_data);
-        let pipelines = Self::create_pipelines(
-            &device,
-            &bind_group_layouts,
-            target_format,
+        let key = PipelineKey {
+            surface_format: target_format,
             alpha_mode,
-            rendering_params.path_sample_count,
-            dual_source_blending,
-            uses_webgl_instance_data,
-        );
+            path_sample_count: rendering_params.path_sample_count,
+        };
+        let (bind_group_layouts, pipelines) = context.pipeline_cache.get_or_create(key, || {
+            let bind_group_layouts =
+                Self::create_bind_group_layouts(&device, uses_webgl_instance_data);
+            let pipelines = Self::create_pipelines(
+                &device,
+                &bind_group_layouts,
+                target_format,
+                alpha_mode,
+                rendering_params.path_sample_count,
+                dual_source_blending,
+                uses_webgl_instance_data,
+            );
+            (bind_group_layouts, pipelines)
+        });
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
